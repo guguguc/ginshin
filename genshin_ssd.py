@@ -21,6 +21,39 @@ REGIONS = {
 }
 
 
+class DesktopNotifier:
+    """Opt in from the desktop wrappers; notification failures must not affect launch."""
+
+    def __init__(self, region):
+        self.enabled = os.getenv("GENSHIN_SSD_NOTIFY") == "1"
+        self.title = "原神（国服）" if region == "cn" else "原神（国际服）"
+        self.notification_id = None
+        self.last_update = None
+        self.last_percent = 0
+
+    def send(self, message, percent=None):
+        if not self.enabled:
+            return
+        cmd = ["notify-send", "-p", "-e", "-t", "5000", "-a", self.title]
+        if self.notification_id:
+            cmd.extend(["-r", self.notification_id])
+        if percent is not None:
+            # Keep frequent log updates, but send at most one alert per 10% and 10 s.
+            now = time.monotonic()
+            if self.last_update is not None and (
+                    now - self.last_update < 10 or percent - self.last_percent < 10):
+                return
+            self.last_update, self.last_percent = now, percent
+            cmd.extend(["-h", f"int:value:{percent}", "-h", "boolean:suppress-sound:true"])
+        try:
+            result = subprocess.run([*cmd, self.title, message], check=True, timeout=1,
+                                    capture_output=True, text=True)
+            value = result.stdout.strip()
+            self.notification_id = value if value.isdecimal() else None
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            self.enabled = False
+
+
 def app_root():
     """Do not create a cache on the system disk if the Windows volume is absent."""
     def mounted():
@@ -129,7 +162,7 @@ def copy_file(src, dest, expected):
         part.unlink(missing_ok=True)
 
 
-def sync(game, source, cache, log):
+def sync(game, source, cache, log, notify=None):
     if source.is_symlink() or source.is_mount():
         raise ValueError(f"源目录已重定向: {source}")
     if cache.resolve().is_relative_to(game.resolve()) or game.resolve().is_relative_to(cache.resolve()):
@@ -176,6 +209,8 @@ def sync(game, source, cache, log):
     copied = 0
     if pending:
         log(f"  0.00% 0/{len(pending)} 0.00/{total/GIB:.2f} GiB 正在复制…")
+        if notify:
+            notify(f"正在同步 {len(pending)} 个资源文件到 SSD…", 0)
     try:
         for i, name in enumerate(pending, 1):
             dest = target / name
@@ -192,6 +227,9 @@ def sync(game, source, cache, log):
                     f"{copied/GIB:.2f}/{total/GIB:.2f} GiB {rate/2**20:.1f} MiB/s "
                     f"剩余 {eta//60:02}:{eta%60:02} {name}")
                 if i < len(pending):
+                    if notify:
+                        notify(f"正在同步 {int(percent)}%（{copied/GIB:.2f}/{total/GIB:.2f} GiB）"
+                               f"\n预计剩余 {eta//60:02}:{eta%60:02}", int(percent))
                     save()
                 last = now
     finally:
@@ -265,6 +303,7 @@ def main(region, args):
         raise SystemExit("非 Linux 平台请使用 GENSHIN_SSD_SYNC_ONLY=1 仅同步")
     game = Path(os.getenv("GENSHIN_GAME_DIR", base) if only else base)
     source = game / data / "StreamingAssets/AssetBundles"
+    notify = DesktopNotifier(region).send
     logfile.parent.mkdir(exist_ok=True)
     with logfile.open("a", encoding="utf-8") as out:
         def log(message):
@@ -276,24 +315,30 @@ def main(region, args):
             fcntl.flock(out, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             print("本服缓存正在使用中，不重复同步或启动。用 --progress 查看进度。", file=sys.stderr)
+            notify("本服正在同步资源或游戏已在运行，不重复启动。")
             return 1
+        notify("正在检查 SSD 游戏资源…")
         try:
             custom = os.getenv("GENSHIN_SSD_ROOT")
             if not custom and sys.platform != "linux":
                 raise ValueError("请指定 GENSHIN_SSD_ROOT 缓存路径")
             root = Path(custom).expanduser().resolve() if custom else app_root()
-            target = sync(game, source, root / region, log)
+            target = sync(game, source, root / region, log, notify)
             if only:
+                notify("SSD 资源同步完成。")
                 return 0
             cmd = ["bwrap", "--dev-bind", "/", "/", "--ro-bind", str(target), str(source), "--"]
             subprocess.run([*cmd, "test", "-d", str(source)], check=True)
         except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
             log(f"SSD 不可用：{exc}")
             if only:
+                notify(f"SSD 同步失败，请查看 {logfile.name}。")
                 return 1
             log("回退到原启动脚本，不使用未完成的副本")
+            notify("SSD 缓存不可用，正在使用移动硬盘启动游戏。")
             return subprocess.call(original)
         log("使用进程内只读 SSD 绑定启动，退出后自动解除")
+        notify("SSD 资源已就绪，正在启动游戏。")
         return subprocess.call(cmd + original)
 
 

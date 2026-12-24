@@ -7,3 +7,5 @@
 # Upstream checkouts and local updater build artifacts.
 /.aagl-src/
 /aagl-update/target/
+__pycache__/
+.macos-build/

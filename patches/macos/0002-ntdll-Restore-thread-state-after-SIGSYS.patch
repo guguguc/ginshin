@@ -1,0 +1,22 @@
+From: Spritz macOS port contributors
+Subject: [PATCH] ntdll: Restore thread state before returning from SIGSYS.
+
+On macOS init_handler() switches GSBASE to the pthread TEB. The syscall
+dispatcher prologue still accesses the Windows TEB through GS before
+switching to the Unix stack. Restore the user-side thread state when
+redirecting a trapped syscall to that prologue, as other signal handlers do.
+
+This is a native Wine signal-handling change, not a game binary patch.
+It is opt-in pending runtime verification.
+
+diff --git a/dlls/ntdll/unix/signal_x86_64.c b/dlls/ntdll/unix/signal_x86_64.c
+--- a/dlls/ntdll/unix/signal_x86_64.c
++++ b/dlls/ntdll/unix/signal_x86_64.c
+@@ -2648,6 +2648,7 @@ static void sigsys_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         frame->restore_flags |= CONTEXT_CONTROL;
+     }
+     RIP_sig(sigcontext) = (ULONG64)__wine_syscall_dispatcher_prolog_end_ptr;
++    leave_handler( data, sigcontext );
+ }
+ #endif
+ 

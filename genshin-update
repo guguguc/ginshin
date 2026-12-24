@@ -1,0 +1,430 @@
+#!/usr/bin/env python3
+"""Standalone Genshin updater. CLI options do not import GTK."""
+from pathlib import Path
+from contextlib import contextmanager
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import threading
+
+ROOT = Path(__file__).resolve().parent
+ENGINE = ROOT / "aagl-update/target/release/genshin-update"
+CONFIG_HOME = Path(os.getenv("XDG_CONFIG_HOME", ""))
+CONFIG = (CONFIG_HOME if CONFIG_HOME.is_absolute() else Path.home() / ".config") / "genshin-update/paths.json"
+DEFAULTS = json.loads((ROOT / "aagl-update/paths.default.json").read_text(encoding="utf-8"))
+PATH_LABELS = {"os_dir": "国际服游戏目录", "cn_dir": "国服游戏目录", "work_dir": "下载及工作目录",
+               "ssd_root": "SSD 缓存根目录（留空自动挂载 App）", "speed_dir": "测速目录"}
+# Defaults from the 1 GiB HDD runs; --downloads always takes precedence.
+DEFAULT_DOWNLOADS = {"os": 4, "cn": 8}
+HELP = f"""原神更新器 · 国服 cn / 国际服 os
+  ./genshin-update                              打开窗口
+  ./genshin-update --local os                   仅读取本机版本
+  ./genshin-update --check cn                   联网检查，不更新
+  ./genshin-update --update os                  确认后再增量更新
+  ./genshin-update --update cn --mode a         仅用原方案，不挂载 App
+  ./genshin-update --speed-test cn              仅下载测速样本，使用测速目录的临时文件
+  ./genshin-update --show-config                查看生效的目录配置
+  ./genshin-update --set-paths --cn-dir "/路径/Genshin Impact Game"   保存国服目录
+  ./genshin-update --local os --game-dir "/路径/国际服"                仅本次覆盖
+  ./genshin-update --reset-paths                还原所有默认目录
+
+图形界面和命令行共用：{CONFIG}
+--set-paths 可同时指定 --cn-dir、--os-dir、--work-dir、--ssd-root、--speed-dir。
+传入空字符串恢复该项默认。SSD 根目录内应有 cn 或 os 子目录；自定义时请先挂载。
+单次操作可用 --game-dir、--work-dir、--ssd-root、--speed-dir，不写配置。
+
+--downloads 1～14，默认国服 {DEFAULT_DOWNLOADS["cn"]}、国际服 {DEFAULT_DOWNLOADS["os"]}。
+测速只下载，更新时另有相同数量的合成与校验线程。
+--mode auto（默认）：确认更新后按需挂载 App，双 NVMe 可用时复用并刷新缓存，
+否则回退方案 A。只更新已有安装，不启动游戏。"""
+
+
+def normalize(values):
+    if not isinstance(values, dict) or values.keys() - DEFAULTS.keys():
+        raise ValueError("目录配置格式或字段错误")
+    result = {}
+    for key, default in DEFAULTS.items():
+        value = values.get(key, "")
+        if not isinstance(value, str) or any(c in value for c in "\r\n\0"):
+            raise ValueError(f"{PATH_LABELS[key]}格式错误")
+        value = value or default
+        if value:
+            path = Path(value).expanduser()
+            if not path.is_absolute() or ".." in path.parts or path == path.parent:
+                raise ValueError(f"{PATH_LABELS[key]}请使用绝对路径或 ~/ 开头的路径")
+            value = str(path)
+        result[key] = value
+    return result
+
+
+def read_paths():
+    try:
+        data = CONFIG.read_text(encoding="utf-8")
+        return normalize(json.loads(data))
+    except FileNotFoundError:
+        return normalize({})
+    except (ValueError, RuntimeError) as exc:
+        raise ValueError(f"请检查 {CONFIG} 或用 --reset-paths 重置：{exc}") from exc
+
+
+def save_paths(values):
+    paths = normalize(values)
+    defaults = normalize({})
+    changes = {k: v for k, v in paths.items() if v != defaults[k]}
+    CONFIG.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=CONFIG.parent, mode="w", encoding="utf-8", delete=False) as tmp:
+        try:
+            json.dump(changes, tmp, ensure_ascii=False, indent=2)
+            tmp.write("\n")
+            tmp.flush()
+            os.replace(tmp.name, CONFIG)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+    return paths
+
+
+@contextmanager
+def engine(args, paths, **kwargs):
+    if not ENGINE.is_file():
+        raise RuntimeError("请先编译更新器：cargo build --locked --release --manifest-path aagl-update/Cargo.toml")
+    operation, region = args[:2]
+    if operation in ("--update", "--speed-test") and "--downloads" not in args:
+        args = [*args, "--downloads", str(DEFAULT_DOWNLOADS[region])]
+    env = dict(os.environ, GENSHIN_GAME_DIR=paths[region + "_dir"], GENSHIN_SPEED_DIR=paths["speed_dir"])
+    if operation not in ("--update", "--desktop"):
+        with subprocess.Popen([ENGINE, *args], cwd=ROOT, env=env, **kwargs) as proc:
+            yield proc
+        return
+    # hpatchz needs an executable filesystem. Do not create a missing custom
+    # mount point or silently fall back to a different workspace.
+    cache = Path(paths["work_dir"])
+    if cache == Path(DEFAULTS["work_dir"]).expanduser():
+        cache.mkdir(exist_ok=True)
+    if not cache.is_dir() or cache.resolve() != cache:
+        raise ValueError(f"工作目录不存在或经过符号链接：{cache}")
+    if os.statvfs(cache).f_flag & os.ST_NOEXEC:
+        raise ValueError(f"工作目录所在分区禁止执行合成工具，请更换目录：{cache}")
+    with tempfile.TemporaryDirectory(prefix="genshin-update-", dir=cache) as workspace:
+        env["TMPDIR"] = workspace
+        env.pop("GENSHIN_UPDATE_SSD_ROOT", None)
+        if paths["ssd_root"]:
+            env["GENSHIN_UPDATE_SSD_ROOT"] = paths["ssd_root"]
+        env.pop("GENSHIN_APP_MOUNTER", None)
+        helper = ROOT / ".genshin-mount-app.local.sh"
+        if helper.is_file():
+            env["GENSHIN_APP_MOUNTER"] = str(helper)
+        with subprocess.Popen([ENGINE, *args], cwd=ROOT, env=env, **kwargs) as proc:
+            yield proc
+
+
+def cli():
+    parser = argparse.ArgumentParser(allow_abbrev=False, add_help=False, usage="%(prog)s --help")
+    actions = parser.add_mutually_exclusive_group(required=True)
+    actions.add_argument("-h", "--help", action="store_true")
+    operations = ("local", "check", "update", "speed-test", "desktop")
+    for op in operations:
+        actions.add_argument("--" + op, dest=op, choices=("cn", "os"))
+    for op in ("--show-config", "--set-paths", "--reset-paths"):
+        actions.add_argument(op, action="store_true")
+    for key in (*PATH_LABELS, "game_dir"):
+        parser.add_argument("--" + key.replace("_", "-"))
+    parser.add_argument("--downloads")
+    parser.add_argument("--mode", choices=("auto", "a"))
+    opts = parser.parse_args()
+    if opts.help:
+        print(HELP)
+        return 0
+    overrides = {k: v for k, v in vars(opts).items() if k in PATH_LABELS and v is not None}
+    if opts.show_config or opts.set_paths or opts.reset_paths:
+        if opts.game_dir is not None or opts.downloads is not None or opts.mode is not None:
+            parser.error("配置操作不接受 --game-dir、--downloads 或 --mode")
+        if opts.set_paths != bool(overrides):
+            parser.error("请用 --set-paths 指定要保存的目录")
+        if opts.reset_paths:
+            paths = save_paths({})
+        else:
+            paths = read_paths()
+            if opts.set_paths:
+                paths = save_paths(paths | overrides)
+        print(f"目录配置：{CONFIG}", file=sys.stderr)
+        print(json.dumps(paths, ensure_ascii=False, indent=2))
+        return 0
+    if "cn_dir" in overrides or "os_dir" in overrides:
+        parser.error("单次操作请用 --game-dir，保存路径请用 --set-paths")
+    operation = next(op for op in operations if vars(opts)[op])
+    region = vars(opts)[operation]
+    if opts.game_dir is not None:
+        overrides[region + "_dir"] = opts.game_dir
+    paths = normalize(read_paths() | overrides)
+    args = ["--" + operation, region]
+    if opts.downloads is not None:
+        args += ["--downloads", opts.downloads]
+    if opts.mode is not None:
+        args += ["--mode", opts.mode]
+    with engine(args, paths) as child:
+        return child.wait()
+
+
+if __name__ == "__main__" and len(sys.argv) > 1:
+    try:
+        sys.exit(cli())
+    except (RuntimeError, OSError, ValueError) as exc:
+        sys.exit(str(exc))
+
+import gi
+gi.require_version("Gtk", "4.0")
+gi.require_version("Adw", "1")
+from gi.repository import Adw, Gio, GLib, Gtk
+
+
+class DirectorySettings(Adw.Window):
+    def __init__(self, parent, saved):
+        super().__init__(title="目录设置", transient_for=parent, modal=True,
+                         default_width=580, default_height=560)
+        self.saved = saved
+        view = Adw.ToolbarView()
+        self.set_content(view)
+        header = Adw.HeaderBar()
+        view.add_top_bar(header)
+        reset = Gtk.Button(label="恢复默认")
+        reset.connect("clicked", lambda *_: self.fill(normalize({})))
+        header.pack_start(reset)
+        save = Gtk.Button(label="保存")
+        save.add_css_class("suggested-action")
+        save.connect("clicked", self.save)
+        header.pack_end(save)
+        scroll = Gtk.ScrolledWindow(hscrollbar_policy=Gtk.PolicyType.NEVER)
+        view.set_content(scroll)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_top=16,
+                      margin_bottom=16, margin_start=20, margin_end=20)
+        scroll.set_child(box)
+        games = Adw.PreferencesGroup(title="已有安装",
+                                    description="选择包含 GenshinImpact.exe 或 YuanShen.exe 的目录。")
+        disks = Adw.PreferencesGroup(title="存储位置",
+                                    description="工作目录须可执行程序。自定义 SSD 根目录须已挂载，"
+                                                "并包含本服 cn 或 os 缓存。测速目录须在独立挂载的磁盘上。")
+        box.append(games)
+        box.append(disks)
+        self.rows = {}
+        for key, title in PATH_LABELS.items():
+            row = Adw.EntryRow(title=title)
+            choose = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                                tooltip_text="选择目录")
+            choose.add_css_class("flat")
+            choose.connect("clicked", self.browse, row)
+            row.add_suffix(choose)
+            (games if key in ("cn_dir", "os_dir") else disks).add(row)
+            self.rows[key] = row
+        self.notice = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        box.append(self.notice)
+        try:
+            self.fill(read_paths())
+        except ValueError as exc:
+            self.fill(normalize({}))
+            self.notice.set_text(f"{exc}\n当前显示默认值，点击保存才会替换损坏的配置。")
+
+    def fill(self, paths):
+        for key, row in self.rows.items():
+            row.set_text(paths[key])
+        self.notice.set_text(f"留空恢复该项默认值。保存后命令行和图形界面共同使用：\n{CONFIG}")
+
+    def browse(self, button, row):
+        dialog = Gtk.FileDialog(title=row.get_title())
+        current = row.get_text()
+        if current and Path(current).is_absolute() and Path(current).is_dir():
+            dialog.set_initial_folder(Gio.File.new_for_path(current))
+
+        def selected(chooser, result):
+            try:
+                folder = chooser.select_folder_finish(result).get_path()
+                if folder:
+                    row.set_text(folder)
+                else:
+                    self.notice.set_text("请选择本地目录。")
+            except GLib.Error as exc:
+                if not exc.matches(Gtk.dialog_error_quark(), Gtk.DialogError.DISMISSED):
+                    self.notice.set_text(str(exc))
+
+        dialog.select_folder(self, None, selected)
+
+    def save(self, *_):
+        try:
+            save_paths({key: row.get_text() for key, row in self.rows.items()})
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.notice.set_text(str(exc))
+            return
+        self.saved()
+        self.close()
+
+
+class Updater(Adw.Application):
+    def __init__(self):
+        super().__init__(application_id="local.genshin.Updater")
+        self.busy = False
+        self.choice = threading.Event()
+
+    def do_activate(self):
+        if self.props.active_window:
+            self.props.active_window.present()
+            return
+        self.window = Adw.ApplicationWindow(application=self, title="原神更新器",
+                                            default_width=510, resizable=False)
+        self.window.connect("close-request", self.close_request)
+        view = Adw.ToolbarView()
+        view.add_top_bar(Adw.HeaderBar())
+        self.window.set_content(view)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16,
+                      margin_top=12, margin_bottom=24, margin_start=24, margin_end=24)
+        view.set_content(box)
+        group = Adw.PreferencesGroup(title="正式版增量更新",
+                                     description="优先更新游戏原目录，不会启动游戏。")
+        box.append(group)
+        self.region = Adw.ComboRow(title="游戏版本", model=Gtk.StringList.new(["国际服", "国服"]))
+        self.count = Adw.ComboRow(title="并发线程", model=Gtk.StringList.new(
+            [f"{i} 下载 + {i} 合成与校验" for i in range(1, 15)]))
+        group.add(self.region)
+        self.dirs = Adw.ActionRow(title="目录设置", activatable=True, use_markup=False,
+                                  subtitle_lines=1)
+        self.dirs.add_suffix(Gtk.Image(icon_name="go-next-symbolic"))
+        self.dirs.connect("activated", self.settings)
+        group.add(self.dirs)
+        group.add(self.count)
+        self.auto = Adw.SwitchRow(title="双 NVMe 自动加速", active=True,
+                                  subtitle="默认按需挂载 App，复用并刷新 SSD 缓存。不可用时回退方案 A。")
+        group.add(self.auto)
+        self.details = Gtk.Label(label="选择服务器后检查版本。下载前会再次确认。", xalign=0,
+                                 wrap=True, selectable=True, lines=6)
+        self.status = Gtk.Label(xalign=0, wrap=True, selectable=True)
+        self.status.add_css_class("dim-label")
+        box.append(self.details)
+        box.append(self.status)
+        buttons = Gtk.Box(spacing=12, homogeneous=True)
+        self.cancel = Gtk.Button(label="取消", visible=False)
+        self.cancel.connect("clicked", lambda *_: self.decide(False))
+        self.action = Gtk.Button(label="检查更新")
+        self.action.add_css_class("suggested-action")
+        self.action.connect("clicked", self.clicked)
+        buttons.append(self.cancel)
+        buttons.append(self.action)
+        box.append(buttons)
+        self.region.connect("notify::selected", self.reset)
+        self.reset()
+        self.window.present()
+
+    def selected_region(self):
+        return ("os", "cn")[self.region.get_selected()]
+
+    def settings(self, *_):
+        try:
+            DirectorySettings(self.window, self.refresh_paths).present()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.status.set_text(str(exc))
+
+    def reset(self, *_):
+        self.count.set_selected(DEFAULT_DOWNLOADS[self.selected_region()] - 1)
+        self.refresh_paths()
+
+    def refresh_paths(self):
+        self.details.set_text("选择服务器后检查版本。下载前会再次确认。")
+        self.status.set_text("")
+        try:
+            paths = read_paths()
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.dirs.set_subtitle("无法读取配置")
+            self.status.set_text(str(exc))
+            return None
+        self.dirs.set_subtitle(paths[self.selected_region() + "_dir"])
+        return paths
+
+    def close_request(self, *_):
+        if self.cancel.get_visible():
+            self.decide(False)
+        elif self.busy:
+            self.status.set_text("操作进行中，请等完成后再关闭。")
+        return self.busy
+
+    def clicked(self, *_):
+        if self.busy:
+            self.decide(True)
+            return
+        paths = self.refresh_paths()
+        if paths is None:
+            return
+        self.busy = True
+        self.action.set_sensitive(False)
+        self.action.set_label("检查中…")
+        self.region.set_sensitive(False)
+        self.dirs.set_sensitive(False)
+        self.count.set_sensitive(False)
+        self.auto.set_sensitive(False)
+        self.choice.clear()
+        self.details.set_text("正在检查游戏目录和官方正式版本…")
+        self.status.set_text("")
+        args = ["--desktop", self.selected_region(),
+                "--downloads", str(self.count.get_selected() + 1)]
+        if not self.auto.get_active():
+            args += ["--mode", "a"]
+        threading.Thread(target=self.worker, args=(args, paths)).start()
+
+    def confirm(self, target):
+        self.status.set_text("将更新原目录的游戏和语音文件，请先退出游戏及其他更新程序。")
+        self.cancel.set_visible(True)
+        self.action.set_label("确认更新到 " + target)
+        self.action.set_sensitive(True)
+        self.cancel.grab_focus()
+
+    def decide(self, yes):
+        self.agreed = yes
+        self.action.set_sensitive(False)
+        self.cancel.set_visible(False)
+        self.action.set_label("更新中…" if yes else "正在取消…")
+        self.choice.set()
+
+    def worker(self, args, paths):
+        details = []
+        message = "检查未完成，请检查游戏目录和网络。"
+        try:
+            # Keep the same checked update plan alive until the user decides.
+            with engine(args, paths, text=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT) as proc:
+                for line in proc.stdout:
+                    message = line.strip()
+                    if message.startswith("CONFIRM\t"):
+                        target = message.split("\t")[1]
+                        if not re.fullmatch(r"\d+\.\d+\.\d+", target):
+                            raise ValueError("更新目标无效")
+                        GLib.idle_add(self.confirm, target)
+                        self.choice.wait()
+                        proc.stdin.write((target if self.agreed else "") + "\n")
+                        proc.stdin.flush()
+                    elif message.startswith(("原神 · ", "游戏目录：", "更新组件：", "正式版更新：",
+                                             "方案 D：", "方案 A：", "自动回退方案 A：")):
+                        details.append(message)
+                        GLib.idle_add(self.details.set_text, "\n".join(details))
+                    else:
+                        GLib.idle_add(self.status.set_text, message)
+                if proc.wait() != 0:
+                    message = "未完成：" + message
+        except (RuntimeError, OSError, ValueError) as exc:
+            message = str(exc)
+        GLib.idle_add(self.finish, message)
+
+    def finish(self, message):
+        if self.details.get_text().startswith("正在检查"):
+            self.details.set_text("无法检查版本")
+        self.status.set_text(message)
+        self.busy = False
+        self.action.set_label("检查更新")
+        self.action.set_sensitive(True)
+        self.region.set_sensitive(True)
+        self.dirs.set_sensitive(True)
+        self.count.set_sensitive(True)
+        self.auto.set_sensitive(True)
+
+
+if __name__ == "__main__":
+    sys.exit(Updater().run(sys.argv))

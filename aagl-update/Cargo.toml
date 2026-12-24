@@ -1,0 +1,13 @@
+[package]
+name = "genshin-update"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+# Same update engine as An Anime Game Launcher 3.19.9, without its GUI or Wine.
+anime-game-core = { git = "https://github.com/an-anime-team/anime-game-core", tag = "1.39.6", features = ["genshin", "install"] }
+anyhow = "1"
+fs2 = "0.4"
+serde_json = "1"
+tempfile = "3"

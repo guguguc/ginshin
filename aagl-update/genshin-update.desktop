@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=原神更新器
+Comment=国服和国际服的正式版增量更新，不启动游戏
+Keywords=Genshin;YuanShen;AAGL;原神;更新;国服;国际服;
+Exec=genshin-update
+Icon=system-software-update
+Categories=Game;
+Terminal=false
+StartupNotify=true

@@ -1,0 +1,9 @@
+# Captured configuration, account data and the MITM CA PRIVATE KEY stay local.
+/diagnostics/mitm-*/
+/__pycache__/
+/tests/__pycache__/
+/.pytest_cache/
+/.venv-mitm/
+# Upstream checkouts and local updater build artifacts.
+/.aagl-src/
+/aagl-update/target/

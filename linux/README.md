@@ -1,0 +1,7 @@
+# Linux x86_64 · [linux-runtime-v1](https://github.com/guguguc/ginshin/releases/tag/linux-runtime-v1)
+
+* [Wine](https://github.com/guguguc/ginshin/releases/download/linux-runtime-v1/wine-linux-x86_64.tar.xz) — byte-for-byte mirror of [NelloKudo/spritz-wine](https://github.com/NelloKudo/spritz-wine/releases/tag/spritz-wine-11.19-2) `spritz-wine-tkg-staging-wow64-11.19-2-x86_64.tar.xz`. Extract the directory containing `bin/wine` as `wine/`.
+* [DXVK](https://github.com/guguguc/ginshin/releases/download/linux-runtime-v1/dxvk-linux-x86_64.tar.gz) — the unmodified `d3d10core.dll`, `d3d11.dll` and `dxgi.dll` from [TwintailTeam/proton-twintail](https://github.com/TwintailTeam/proton-twintail/releases/tag/twintail-11.0-20261222-slr), generic `proton-twintail-11.0-20261222-slr-x86_64.tar.xz` (SHA256 `2ade3d80341eed5a6d75dbbd9f12fea1ef96ce43dc4b20c886df47ec881dfd46`). The upstream `files/lib/wine/dxvk/{x86_64-windows,i386-windows}` folders map to `dxvk/{x64,x32}`; no other Proton components are required.
+* [Sources and notices](https://github.com/guguguc/ginshin/releases/download/linux-runtime-v1/source-linux-x86_64.tar.gz) — Wine 11.19 (`455e3509b98a6919fd4ad1def4803e08c41c03b2`), Wine Staging `766285c4fc8fcf92e9d7c76f5f8a5f5d65d3fb5f`, Spritz build scripts and patch set `98d6778e669ac80dd8f52d81c6177f1ac80a0044`, DXVK `882df4655e72c71a1a3da22405c86104b0357878` per Twintail's `dxvk/version`.
+
+Verify with [SHA256SUMS](SHA256SUMS). Wine is distributed under LGPL-2.1-or-later; see the included upstream license files for individual components.

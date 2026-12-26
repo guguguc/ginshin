@@ -38,6 +38,7 @@ fn snapshot(pids: ProcessesToUpdate<'_>) -> System {
         pids,
         true,
         ProcessRefreshKind::nothing()
+            .without_tasks()
             .with_cmd(UpdateKind::Always)
             .with_user(UpdateKind::Always)
             .with_exe(UpdateKind::Always),

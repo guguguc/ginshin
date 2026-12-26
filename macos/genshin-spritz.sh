@@ -60,6 +60,8 @@ elif [ -z "${WINEDEBUG:-}" ]; then
     export WINEDEBUG="err+all"
 fi
 
+. "$(dirname -- "${BASH_SOURCE[0]}")/dxvk_present.sh"
+. "$(dirname -- "${BASH_SOURCE[0]}")/performance_hud.sh"
 {
     echo
     echo "===== $(date '+%Y-%m-%dT%H:%M:%S%z') start pid=$$ ====="
@@ -68,6 +70,8 @@ fi
     echo "WINE=$WINE"
     echo "WINEDLLOVERRIDES=$WINEDLLOVERRIDES"
     echo "game_dir=$GAME_DIR"
+    echo "DXVK_CONFIG_FILE=${DXVK_CONFIG_FILE:-default}"
+    echo "GENSHIN_HUD=${GENSHIN_HUD:-1} DXVK_HUD=${DXVK_HUD:-off}"
     printf 'command: '
     printf '%q ' "$WINE" "$GAME" "$@"
     printf '\n'
@@ -76,6 +80,7 @@ fi
         exit 0
     fi
     cd -- "$GAME_DIR" || exit 1
+    start_companions GenshinImpact
     "$WINE" "$GAME" "$@"
     rc=$?
     echo "===== $(date '+%Y-%m-%dT%H:%M:%S%z') exit rc=$rc ====="

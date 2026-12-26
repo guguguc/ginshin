@@ -88,6 +88,9 @@ def main() -> None:
         icon = create_game_icon(args.game_exe, work)
         shutil.copy2(icon, resources / "genshin.icns")
         shutil.copy2(source, resources / source.name)
+        for helper in ('performance_hud.sh', 'performance_hud.m',
+                       'dxvk_present.sh', 'dxvk-immediate.conf', 'window_guard.py', 'window_guard.c'):
+            shutil.copy2(source.parent / helper, resources / helper)
         entry = source.name
         if args.ssd:
             entry = 'genshin-spritz-cn-ssd.sh'

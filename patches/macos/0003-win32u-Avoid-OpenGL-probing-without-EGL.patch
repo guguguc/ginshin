@@ -1,0 +1,39 @@
+Subject: [PATCH] win32u: Avoid initializing OpenGL for GPU discovery without EGL.
+
+get_opengl_gpus() only enumerates devices_egl. Without SONAME_LIBEGL
+there is no code to populate this list. Return the same successful empty
+result without triggering native WGL pixel format enumeration. The first
+actual OpenGL client still initializes the driver through pthread_once.
+
+Source: https://github.com/wine-mirror/wine.git
+Base tag: wine-11.19
+Base commit: 455e3509b98a6919fd4ad1def4803e08c41c03b2
+Checkout: detached HEAD at the pinned commit, not a moving branch.
+
+This patch applies directly to the above Wine release. For the tested
+macOS x86_64 build, build_spritz_macos.py used the portable selection
+from https://github.com/NelloKudo/spritz-wine.git at detached commit
+98d6778e669ac80dd8f52d81c6177f1ac80a0044 (23 patches including the
+local 0001 replacement), then the local 0002 SIGSYS fix. Neither changes
+dlls/win32u/opengl.c. This patch was applied separately for the trial.
+
+diff --git a/dlls/win32u/opengl.c b/dlls/win32u/opengl.c
+index 5267f75b711dbc1c288a85e90d96a11a043f527b..3f9c50c8552242daff28d33ecc8dcbe8b2f9670d 100644
+--- a/dlls/win32u/opengl.c
++++ b/dlls/win32u/opengl.c
+@@ -3525,6 +3525,7 @@
+ 
+ BOOL get_opengl_gpus( struct list *gpus )
+ {
++#ifdef SONAME_LIBEGL
+     struct egl_platform *egl;
+ 
+     if (!__wine_get_opengl_driver( WINE_OPENGL_DRIVER_VERSION )) return FALSE;
+@@ -3541,6 +3542,7 @@
+         gpu->memory = egl->video_memory;
+         list_add_tail( gpus, &gpu->entry );
+     }
++#endif
+ 
+     return TRUE;
+ }

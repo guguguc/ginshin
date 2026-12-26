@@ -1,0 +1,6 @@
+* text eol=lf
+*.patch -text -whitespace
+series text eol=lf
+SHA256SUMS text eol=lf
+nvidia-macos-driver/** -text -whitespace
+*.bundle binary

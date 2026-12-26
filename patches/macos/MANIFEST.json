@@ -1,0 +1,51 @@
+{
+  "schema": 1,
+  "wine_repository": "https://github.com/wine-mirror/wine.git",
+  "wine_tag": "wine-11.19",
+  "wine_commit": "455e3509b98a6919fd4ad1def4803e08c41c03b2",
+  "wine_tree": "176800a88068efe9694b7c20d0a5f808da0e98f8",
+  "spritz_repository": "https://github.com/NelloKudo/spritz-wine.git",
+  "spritz_commit": "98d6778e669ac80dd8f52d81c6177f1ac80a0044",
+  "checkout": "Both sources pinned by commit (detached HEAD); upstream default branches: master.",
+  "spritz_patch_count": 22,
+  "portable_patch_count": 23,
+  "local_patch_count": 3,
+  "applied_patch_count": 25,
+  "trees_after_patch": {
+    "23": "11e14ebbd90e7e3ad907e7fd6f7d8fbdc7d06642",
+    "24": "2cdd3fc0d5f1ffde6f0000cf73518e71a93392f2",
+    "25": "b994acb9b87cac5b0a0d48f3dcedb809bf7adf00"
+  },
+  "patches": [
+    "0001-Rebase-Spritz-disconnect-on-upstream-Wine-11.19.patch",
+    "0001-spritz/0003-programs-Add-Steam.exe-stub-from-Proton.patch",
+    "0001-spritz/0004-ntdll-Allow-launching-apps-from-steam.exe-stub.patch",
+    "0001-spritz/0005-HACK-ntdll-Set-WINE_ENABLE_STEAM_STUB-for-some-games.patch",
+    "0001-spritz/0009-HACK-ws2_32-Allow-changing-request-timeout-with-WINE.patch",
+    "0001-spritz/0010-crypt32-Don-t-sort-items-when-updating-attributes-fo.patch",
+    "0002-proton-controllers/0001-winebus-Allow-overriding-hidraw-input-with-PROTON_DI.patch",
+    "0002-proton-controllers/0002-winebus-Disable-Hidraw-by-default-add-log-message.patch",
+    "0003-tkg/0001-ntdll-loader-add-support-for-overriding-IMAGE_FILE_L.patch",
+    "0003-tkg/0003-user32-Update-system-colors.patch",
+    "0003-tkg/0004-comctl32-Remove-rounded-edges-from-tabs.patch",
+    "0003-tkg/0005-user32-Draw-buttons-as-flat-by-default.patch",
+    "0003-tkg/0006-comctl32-Don-t-use-a-dotty-pen-for-treeview.patch",
+    "0003-tkg/0007-user32-Draw-focus-rects-in-solid-blue.patch",
+    "0005-misc/0004-ntdll-Never-use-CLOCK_REALTIME_COARSE.patch",
+    "0005-misc/0005-ntdll-Implement-NtDelayExecution-relative-wait-using.patch",
+    "0005-misc/0006-wdfldr.sys-Add-stub-dll.patch",
+    "0005-misc/0007-wdfldr.sys-Semi-implement-WdfVersionBind.patch",
+    "0005-misc/0008-wdfldr.sys-Populate-function-table-for-WdfDriverMini.patch",
+    "0008-pending-MR/10829-Futex-optimizations/0001-ntdll-Make-futex-spinlock-adaptive.patch",
+    "0008-pending-MR/10829-Futex-optimizations/0002-ntdll-Increase-number-of-futex-queues-to-1024.patch",
+    "0008-pending-MR/10829-Futex-optimizations/0003-ntdll-Improve-futex-queue-selection-to-reduce-collis.patch",
+    "0008-pending-MR/10871-Respect-runtime-font-smoothing-settings/0002-win32u-Respect-runtime-font-smoothing-settings.patch",
+    "0002-ntdll-Restore-thread-state-after-SIGSYS.patch",
+    "0003-win32u-Avoid-OpenGL-probing-without-EGL.patch"
+  ],
+  "notes": {
+    "production": "All 25 patches, including the 0003 OpenGL startup optimization. Trees refer to sources before regeneration.",
+    "previous": "First 24 patches: portable profile plus local SIGSYS fix.",
+    "disconnect": "The vendored top-level 0001 patch replaces Spritz 0001-spritz/0002 and is the rebased patch actually applied."
+  }
+}

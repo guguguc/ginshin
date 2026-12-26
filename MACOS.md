@@ -19,7 +19,12 @@ Pinned sources:
 - Wine: `wine-mirror/wine`, `455e3509b98a6919fd4ad1def4803e08c41c03b2` (11.19).
 - Spritz: `NelloKudo/spritz-wine`, `98d6778e669ac80dd8f52d81c6177f1ac80a0044`.
 
-The helper fetches patches directly from the pinned Spritz checkout and records
+For the **installed 25-patch Wine** (including the SIGSYS and OpenGL fixes),
+use the [standalone macOS patch bundle](patches/macos/README.md). It needs
+only the pinned Wine checkout for offline replay. The first 24 patches
+reproduce the previous runtime's sources before the OpenGL optimization.
+
+The original `build_spritz_macos.py` profile helper fetches patches directly from the pinned Spritz checkout and records
 their SHA-256 hashes, local rebases and the prepared source commit in `prepared.json`.
 Upstream patch authorship/license notices remain in the original patch files.
 

@@ -55,6 +55,56 @@ On the development machine `current` selects the user-confirmed working
 are retained unchanged. A new installation does not silently change `current`;
 its generated launcher can always be run directly.
 
+### DXVK presentation
+
+The [NVIDIA macOS driver source and offline Git archive](../patches/macos/DRIVER.md)
+include the NVK Metal direct-present branch used for PR #816.
+
+The CN SSD profile uses a [patched DXVK-macOS release](../patches/macos/dxvk/README.md)
+with deferred image acquisition in Immediate mode. Set `DXVK_NVK_DEFER_ACQUIRE=0`
+to use eager acquisition. The installer manifest `dxvk.json` points to the upstream archive.
+
+The macOS launchers and CN apps use `dxvk-immediate.conf` for YuanShen.exe
+and GenshinImpact.exe. `dxgi.syncInterval = 0` requests immediate presentation
+without changing resolution, graphics quality or the game's own FPS limit.
+Check the last `Present mode` in the game's `*_d3d11.log` for `IMMEDIATE`.
+An explicit `DXVK_CONFIG_FILE` or `DXVK_CONFIG` takes precedence. The CN and
+international scripts also respect an existing `dxvk.conf` in the game directory.
+
+If you see tearing, set `GENSHIN_IMMEDIATE=0` for one launch or create
+`~/.local/share/genshin-spritz-mac/immediate.off` to let the game control
+VSync, including in the Finder apps. Remove the marker to re-enable the override.
+
+The CN and international scripts also watch the game's DXVK log for repeated
+swapchain creation at a constant size (at least eight times per second for
+two consecutive samples). In a foreground, decorated game window the helper
+can restore the client area to the buffer size if both axes are within 1%
+and at most 16 pixels off. It checks for a stable window first and waits at
+least 30 seconds between attempts. It uses the private LLVM toolchain and Wine
+headers to build `window-guard.exe` on demand. The HUD is independent. Set
+`GENSHIN_WINDOW_GUARD=0` or create `~/.local/share/genshin-spritz-mac/window-guard.off`
+to disable automatic window adjustment.
+
+### In-game performance display
+
+The CN and international scripts above, their SSD wrappers and newly built CN
+apps enable `DXVK_HUD=fps` by default. DXVK draws the game frame rate in the
+upper left. A click-through macOS panel at the upper right shows overall GPU
+and CPU utilization (0–100%, updated twice per second) for a foreground Wine
+window. `--` means the driver provided no utilization reading. The helper
+builds locally on first launch using Apple Clang and the system frameworks.
+If it cannot build, DXVK can still display FPS.
+
+```bash
+GENSHIN_HUD=0 macos/genshin-spritz-cn.sh        # disable both for this launch
+DXVK_HUD=fps,frametimes macos/genshin-spritz.sh # also show frame times
+```
+
+For Finder/Dock launches, create `~/.local/share/genshin-spritz-mac/hud.off`
+to disable both displays or remove that marker to re-enable them. Changes
+take effect on the next launch. To sample CPU and GPU once after the first
+build, run `~/.local/share/genshin-spritz-mac/performance-hud --sample`.
+
 ### Reuse the Linux SSD cache on macOS
 
 Use `macos/genshin-spritz-cn-ssd.sh` for CN or `macos/genshin-spritz-ssd.sh`
@@ -81,6 +131,19 @@ to the SSD; other existing entries link to the original installation. New files
 created at the three mirrored directory levels can remain in the view. Update
 the original installation, never the view. Quit the game before updating or
 switching launchers. The ordinary app and scripts still launch from `/Volumes/data`.
+
+If closing the window leaves the CN SSD game running, double-click
+`quit-cn-ssd.command` and confirm with `y`. It targets one exact SSD-view
+`YuanShen.exe` process and checks its start time again before signaling it.
+Use `macos/quit-cn-ssd.command --check` for detection only. The helper does
+not target games launched directly from the original disk.
+
+For a separate CN SSD default, `~/.local/share/genshin-spritz-mac/cn-ssd-default`
+can point to a runtime root with its own `current/prefix` and a shared `ssd-cn.log`
+linked to the main lock. This machine selects `trial-dxvk-1.10.3-immediate`.
+The CN SSD app and shell entry use that profile's `current` for the DXVK state
+cache and show `fps,compiler`. An explicit `GENSHIN_MAC_ROOT` takes precedence.
+Remove only the `cn-ssd-default` symlink to return to the main runtime.
 
 `--progress` follows `~/.local/share/genshin-spritz-mac/ssd-{cn,os}.log`.
 `--sync-only` returns failure instead of falling back. `GENSHIN_DRY_RUN=1`

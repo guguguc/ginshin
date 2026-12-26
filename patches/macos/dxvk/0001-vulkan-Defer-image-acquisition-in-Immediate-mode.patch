@@ -1,0 +1,70 @@
+Subject: [PATCH] vulkan: Defer image acquisition in Immediate mode.
+
+Source: https://github.com/Gcenx/DXVK-macOS.git
+Base tag: v1.10.3-20230507
+Base commit: 4948b304195f2898c13689a9ed1d231394402767
+
+Avoid waiting for the next drawable on the submission thread. Leave the
+acquire status at VK_NOT_READY for the next acquireNextImage call. Other
+present modes keep eager acquisition. Set DXVK_NVK_DEFER_ACQUIRE=0 to
+restore the original behavior in Immediate mode as well.
+
+diff --git a/src/vulkan/vulkan_presenter.cpp b/src/vulkan/vulkan_presenter.cpp
+index 5bd9193b8d99d93d6af92d2154c2765b5fea4bb4..c9029e17ddd48d8c399e47a10134594e04b997fc 100644
+--- a/src/vulkan/vulkan_presenter.cpp
++++ b/src/vulkan/vulkan_presenter.cpp
+@@ -1,6 +1,7 @@
+ #include "vulkan_presenter.h"
+ 
+ #include "../dxvk/dxvk_format.h"
++#include "../util/util_env.h"
+ 
+ namespace dxvk::vk {
+ 
+@@ -11,6 +12,7 @@ namespace dxvk::vk {
+           PresenterDevice device,
+     const PresenterDesc&  desc)
+   : m_vki(vki), m_vkd(vkd), m_device(device), m_window(window) {
++    m_deferAcquire = env::getEnvVar("DXVK_NVK_DEFER_ACQUIRE") != "0";
+     // As of Wine 5.9, winevulkan provides this extension, but does
+     // not filter the pNext chain for VkSwapchainCreateInfoKHR properly
+     // before passing it to the Linux sude, which breaks RenderDoc.
+@@ -79,16 +81,19 @@ namespace dxvk::vk {
+     if (status != VK_SUCCESS && status != VK_SUBOPTIMAL_KHR)
+       return status;
+ 
+-    // Try to acquire next image already, in order to hide
+-    // potential delays from the application thread.
+     m_frameIndex += 1;
+     m_frameIndex %= m_semaphores.size();
+ 
+-    sync = m_semaphores.at(m_frameIndex);
+-
+-    m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
+-      m_swapchain, std::numeric_limits<uint64_t>::max(),
+-      sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++    // In immediate mode the next D3D11 Present flushes rendering before
++    // acquiring. Keep drawable waits off the submission thread on NVK.
++    if (m_deferAcquire && m_info.presentMode == VK_PRESENT_MODE_IMMEDIATE_KHR) {
++      m_acquireStatus = VK_NOT_READY;
++    } else {
++      sync = m_semaphores.at(m_frameIndex);
++      m_acquireStatus = m_vkd->vkAcquireNextImageKHR(m_vkd->device(),
++        m_swapchain, std::numeric_limits<uint64_t>::max(),
++        sync.acquire, VK_NULL_HANDLE, &m_imageIndex);
++    }
+ 
+     bool vsync = m_info.presentMode == VK_PRESENT_MODE_FIFO_KHR
+               || m_info.presentMode == VK_PRESENT_MODE_FIFO_RELAXED_KHR;
+diff --git a/src/vulkan/vulkan_presenter.h b/src/vulkan/vulkan_presenter.h
+index 8df19ea93f411be656ea6e76dfd7125e9d3d41a0..d3d6f87e2acfd479ba65ed9fae799130bbdee885 100644
+--- a/src/vulkan/vulkan_presenter.h
++++ b/src/vulkan/vulkan_presenter.h
+@@ -192,6 +192,7 @@ namespace dxvk::vk {
+     uint32_t m_frameIndex = 0;
+ 
+     VkResult m_acquireStatus = VK_NOT_READY;
++    bool m_deferAcquire = true;
+ 
+     FpsLimiter m_fpsLimiter;
+ 

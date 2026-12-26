@@ -9,4 +9,5 @@ if [ ! -f "$LAUNCHER" ]; then
     echo "error: no macOS launcher found; see macos/README.md" >&2
     exit 1
 fi
+. "$(dirname -- "${BASH_SOURCE[0]}")/dxvk_present.sh"
 exec /bin/bash "$LAUNCHER" "$@"

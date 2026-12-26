@@ -7,25 +7,9 @@ use std::os::unix::fs::MetadataExt;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use tempfile::TempDir;
 
-// Both the asset names and the names of files retired by Sophon come from
-// manifests. Only allow normal relative game paths, including on exFAT.
-pub(super) fn validate(root: &Path, name: &str) -> Result<()> {
-    let mut path = root.to_owned();
-    ensure!(!name.contains(['\\', ':', '\0']), "无效资源路径");
-    for part in name.split('/') {
-        ensure!(
-            !part.is_empty() && !part.ends_with(['.', ' ']),
-            "无效路径：{name}"
-        );
-        path.push(part);
-        ensure!(!path.is_symlink(), "拒绝符号链接：{}", path.display());
-    }
-    ensure!(
-        !path.try_exists()? || path.is_file(),
-        "不是普通文件：{name}"
-    );
-    Ok(())
-}
+#[path = "transaction.rs"]
+mod transaction;
+pub(super) use transaction::validate;
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Fingerprint {
@@ -173,46 +157,8 @@ fn run_patch(patcher: &SophonPatcher, from: Version, stage: &Path, downloads: us
     Ok(())
 }
 
-fn move_file(src: &Path, dest: &Path) -> io::Result<()> {
-    fs::create_dir_all(dest.parent().unwrap())?;
-    fs::rename(src, dest)
-}
-
-// Renames stay on the original volume. Keep the old files until every rename
-// succeeds, and keep the recovery directory if a rollback itself fails.
 fn publish(root: &Path, stage: &Path, backup: TempDir, changes: &Changes) -> Result<()> {
-    let mut moves = Vec::new();
-    let mut transfer = |src: PathBuf, dst: PathBuf| -> Result<()> {
-        move_file(&src, &dst).with_context(|| format!("替换失败：{}", dst.display()))?;
-        moves.push((src, dst));
-        Ok(())
-    };
-    let result = (|| -> Result<()> {
-        let obsolete = changes
-            .retired
-            .iter()
-            .filter(|n| !changes.outputs.contains_key(*n));
-        for name in changes.outputs.keys().chain(obsolete) {
-            validate(root, name)?;
-            let live = root.join(name);
-            if live.try_exists()? {
-                transfer(live.clone(), backup.path().join(name))?;
-            }
-            if changes.outputs.contains_key(name) {
-                transfer(stage.join(name), live)?;
-            }
-        }
-        Ok(())
-    })();
-    if let Err(err) = result {
-        for (src, dst) in moves.iter().rev() {
-            if move_file(dst, src).is_err() {
-                bail!("{err}；回滚未完成，请保留备份：{}", backup.keep().display());
-            }
-        }
-        return Err(err.context("已回滚替换操作"));
-    }
-    Ok(())
+    transaction::publish(root, stage, backup, &changes.outputs, &changes.retired)
 }
 
 pub fn apply(

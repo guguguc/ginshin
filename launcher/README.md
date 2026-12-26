@@ -2,6 +2,30 @@
 
 Rust + GPUI 0.3 桌面应用。布局参考 [TwintailLauncher](https://github.com/TwintailTeam/TwintailLauncher/tree/36d23d48c6158a42bee787319975959ffc555944/src/components/layout)。背景和图标通过官方 `getGames` 接口获取并缓存；离线时可直接使用已安装游戏。运行时不调用项目的 Python、Shell、GTK 或 PowerShell 脚本。
 
+## 一键编译安装（Arch Linux / macOS）
+
+在完整的 Ginshin 仓库里，用普通用户运行 [install.sh](install.sh)。首次安装和更新都用同一条命令。
+
+```bash
+~/ginshin/launcher/install.sh
+```
+
+- **Arch Linux x86_64** 缺少 `base-devel` 时先用 `sudo pacman -S --needed base-devel` 安装。随后按 [PKGBUILD](arch/PKGBUILD) 用 `makepkg` 补齐依赖、编译并生成 `.pkg.tar.zst`，再由 `pacman -U` 安装。可在应用菜单搜索 **Ginshin** 或运行 `/usr/bin/ginshin`。
+- **macOS** 需要 Xcode 命令行工具和 Rust。脚本会从 `ginshin.png` 生成应用图标，打包并验证本地签名后安装到 `~/Applications/Ginshin 原神启动器.app`。可直接在 Finder 中打开。
+
+脚本使用 `Cargo.lock` 构建 Release 版，默认并行 28 个任务，后续构建复用已有产物。内存较少时可运行 `CARGO_BUILD_JOBS=8 ~/ginshin/launcher/install.sh`。首次启动后，在「环境」中选择已有 Wine 环境或初始化容器。系统显卡驱动由操作系统管理。
+
+### Arch Linux 单独打包
+
+运行以下命令会安装缺少的构建依赖并生成安装包，跳过启动器安装。脚本最后会显示完整包路径。同一版本再次打包会覆盖原包。
+
+```bash
+cd ~/ginshin/launcher
+./install.sh --package-only
+```
+
+当前版本的包位于 `target/arch/ginshin-0.1.0-1-x86_64.pkg.tar.zst`。可用 `pacman -Qlp <包路径>` 查看文件，用 `sudo pacman -U <包路径>` 安装或更新，用 `sudo pacman -R ginshin` 卸载。包内只含启动器、菜单入口和图标，用户配置、Wine 环境与游戏文件独立保存。
+
 ## 使用
 
 1. **设置**：分别选择包含 `YuanShen.exe`、`GenshinImpact.exe` 的原始国服和国际服目录。不要选择 SSD 映射视图。设置立即保存。左侧 CN / OS 切服。
@@ -68,5 +92,3 @@ target/release/ginshin --verify-ssd cn
 ```
 
 `--local`、`--check`、`--verify-ssd` 是只读检查。`official_chunk_roundtrip` 在临时目录合成官方版本标记和语音清单。可用 `cargo test --release --locked compare_chunk_concurrency -- --ignored --nocapture` 从国际服 CDN 下载同一大文件六次，在临时目录对比 1、4、8 路合成耗时。可选 `linux_runner_layout` 测试需要 `GINSHIN_TEST_ASSETS` 指向以 SHA-256 命名的 Linux 运行库归档目录。
-
-macOS 打包：将 `Info.plist` 放到应用的 `Contents`、`target/release/ginshin` 放到 `Contents/MacOS/`，本机已有的 `genshin.icns` 放到 `Contents/Resources/`，然后用 `codesign` 签名应用包。

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Ginshin
+Name[zh_CN]=Ginshin 原神启动器
+Exec=/usr/bin/ginshin
+Icon=ginshin
+Terminal=false
+Categories=Game;

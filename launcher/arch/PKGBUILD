@@ -1,0 +1,28 @@
+# Local build from the adjacent Ginshin checkout.
+pkgname=ginshin
+pkgver=0.1.0
+pkgrel=1
+pkgdesc='原神国服与国际服启动器（Rust + GPUI）'
+arch=('x86_64')
+url='https://github.com/guguguc/ginshin'
+license=('GPL-3.0-or-later')
+depends=('glibc' 'gcc-libs' 'fontconfig' 'freetype2' 'libx11' 'libxcb'
+         'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'vulkan-icd-loader')
+makedepends=('desktop-file-utils')
+if ! command -v cargo >/dev/null || ! command -v rustc >/dev/null; then
+    makedepends+=('rust')
+fi
+options=('!debug' '!lto')
+
+build() {
+    cd "$startdir/.."
+    cargo build --locked --release --bin ginshin --target-dir "$PWD/target" -j "${CARGO_BUILD_JOBS:-28}"
+    desktop-file-validate arch/ginshin.desktop
+}
+
+package() {
+    cd "$startdir/.."
+    install -Dm755 target/release/ginshin "$pkgdir/usr/bin/ginshin"
+    install -Dm644 arch/ginshin.desktop "$pkgdir/usr/share/applications/ginshin.desktop"
+    install -Dm644 ginshin.png "$pkgdir/usr/share/pixmaps/ginshin.png"
+}

@@ -10,25 +10,40 @@ use std::{
     time::{Duration, Instant},
 };
 
+fn open_log(region: Region) -> Result<File> {
+    let path = LogKind::launcher_path(region);
+    fs::create_dir_all(base())?;
+    if let Ok(meta) = path.symlink_metadata() {
+        ensure!(meta.is_file(), "启动器日志不是普通文件");
+        if meta.len() > 4 << 20 {
+            fs::rename(&path, path.with_extension("log.old"))?;
+        }
+    }
+    Ok(File::options().create(true).append(true).open(&path)?)
+}
+fn write_line(file: &File, msg: &str) {
+    let text = format!(
+        "{}  {}\n",
+        jiff::Zoned::now().strftime("%m-%d %H:%M:%S"),
+        msg.replace(['\r', '\n'], " ")
+    );
+    let mut file = file;
+    let _ = file.write_all(text.as_bytes());
+}
+pub(super) fn append(region: Region, msg: &str) {
+    if let Ok(file) = open_log(region) {
+        write_line(&file, msg);
+    }
+}
+
 pub(super) struct Journal {
     file: Option<File>,
     last: Mutex<Option<Instant>>,
 }
 impl Journal {
     pub(super) fn start(cfg: &Config, action: &Action) -> Self {
-        let path = LogKind::launcher_path(cfg.region);
-        let open = || -> Result<File> {
-            fs::create_dir_all(base())?;
-            if let Ok(meta) = path.symlink_metadata() {
-                ensure!(meta.is_file(), "启动器日志不是普通文件");
-                if meta.len() > 4 << 20 {
-                    fs::rename(&path, path.with_extension("log.old"))?;
-                }
-            }
-            Ok(File::options().create(true).append(true).open(&path)?)
-        };
         let log = Self {
-            file: open().ok(),
+            file: open_log(cfg.region).ok(),
             last: Mutex::new(None),
         };
         let label = match action {
@@ -58,13 +73,8 @@ impl Journal {
         log
     }
     pub(super) fn write(&self, msg: &str) {
-        if let Some(mut file) = self.file.as_ref() {
-            let text = format!(
-                "{}  {}\n",
-                jiff::Zoned::now().strftime("%m-%d %H:%M:%S"),
-                msg.replace(['\r', '\n'], " ")
-            );
-            let _ = file.write_all(text.as_bytes());
+        if let Some(file) = self.file.as_ref() {
+            write_line(file, msg);
         }
     }
     pub(super) fn progress(&self, msg: &str, fraction: f32) {

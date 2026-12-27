@@ -5,6 +5,7 @@ use gpui::{
     SharedString, TitlebarOptions, Window, WindowBounds, WindowOptions, div, img,
     linear_color_stop as stop, linear_gradient, prelude::*, px, relative, rgb, rgba, size,
 };
+use runtime::inject::{DllValidation, Operation};
 use runtime::session::{self, State, Stop};
 mod logs;
 use std::sync::mpsc::{self, Sender};
@@ -78,12 +79,18 @@ enum Pick {
     Global,
     Cache,
     Runtime,
+    CnDll,
+    OsDll,
 }
 struct Launcher {
     cfg: Config,
     environments: runtime::Scan,
     page: Page,
     busy: bool,
+    inject_busy: bool,
+    cn_dll_validation: DllValidation,
+    os_dll_validation: DllValidation,
+    dll_validation_gen: u64,
     game: Option<(State, Sender<Stop>)>,
     attached: bool,
     status: String,
@@ -102,6 +109,7 @@ enum Event {
     Game(State, String),
     Version(String),
     Done(Result<Outcome>),
+    InjectDone(Operation, std::result::Result<String, String>),
 }
 fn glass() -> gpui::Div {
     div()
@@ -161,6 +169,10 @@ impl Launcher {
             cfg,
             page: Page::Home,
             busy: false,
+            inject_busy: false,
+            cn_dll_validation: DllValidation::Unconfigured,
+            os_dll_validation: DllValidation::Unconfigured,
+            dll_validation_gen: 0,
             game: None,
             attached: false,
             status: String::new(),
@@ -186,8 +198,53 @@ impl Launcher {
             });
         })
         .detach();
+        state.refresh_dll_validation(cx);
         state.run(Action::Local, cx);
         state
+    }
+    fn dll_validation(&self, region: Region) -> &DllValidation {
+        match region {
+            Region::Cn => &self.cn_dll_validation,
+            Region::Global => &self.os_dll_validation,
+        }
+    }
+    fn refresh_dll_validation(&mut self, cx: &mut Cx<Self>) {
+        self.dll_validation_gen = self.dll_validation_gen.wrapping_add(1);
+        let token = self.dll_validation_gen;
+        let cn = self.cfg.cn_dll.clone();
+        let os = self.cfg.os_dll.clone();
+        self.cn_dll_validation = if cn.is_some() {
+            DllValidation::Checking
+        } else {
+            DllValidation::Unconfigured
+        };
+        self.os_dll_validation = if os.is_some() {
+            DllValidation::Checking
+        } else {
+            DllValidation::Unconfigured
+        };
+        if cn.is_none() && os.is_none() {
+            return;
+        }
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let cn_res = runtime::inject::validate_dll(cn.as_deref());
+            let os_res = runtime::inject::validate_dll(os.as_deref());
+            let _ = tx.try_send((cn_res, os_res));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok((cn_res, os_res)) = rx.recv().await {
+                let _ = this.update(cx, |s, cx| {
+                    if s.dll_validation_gen != token {
+                        return;
+                    }
+                    s.cn_dll_validation = cn_res;
+                    s.os_dll_validation = os_res;
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
     fn images(&mut self) {
         self.background = fs::read(base().join("background")).ok().and_then(art);
@@ -207,6 +264,9 @@ impl Launcher {
             self.environments = runtime::scan(&self.cfg);
         }
         self.page = page;
+        if matches!(page, Page::Settings | Page::Tools) {
+            self.refresh_dll_validation(cx);
+        }
         if matches!(page, Page::Logs) {
             self.follow_logs(cx);
         }
@@ -225,8 +285,12 @@ impl Launcher {
             return;
         }
         let reload = self.cfg.region != cfg.region || self.cfg.game() != cfg.game();
+        let dll_changed = self.cfg.cn_dll != cfg.cn_dll || self.cfg.os_dll != cfg.os_dll;
         self.cfg = cfg;
         self.environments = runtime::scan(&self.cfg);
+        if dll_changed {
+            self.refresh_dll_validation(cx);
+        }
         if reload {
             self.version = None;
             self.target = None;
@@ -241,11 +305,16 @@ impl Launcher {
         if self.busy {
             return;
         }
+        let is_dll = matches!(kind, Pick::CnDll | Pick::OsDll);
         let answer = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
+            files: is_dll,
+            directories: !is_dll,
             multiple: false,
-            prompt: Some("选择目录".into()),
+            prompt: Some(if is_dll {
+                "选择 DLL 文件".into()
+            } else {
+                "选择目录".into()
+            }),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = answer.await
@@ -255,7 +324,7 @@ impl Launcher {
                     let exe = match kind {
                         Pick::Cn => Some(Region::Cn.exe()),
                         Pick::Global => Some(Region::Global.exe()),
-                        Pick::Cache | Pick::Runtime => None,
+                        Pick::Cache | Pick::Runtime | Pick::CnDll | Pick::OsDll => None,
                     };
                     if let Some(name) = exe
                         && (!path.join(name).is_file() || path.join(".spritz-source").exists())
@@ -275,6 +344,8 @@ impl Launcher {
                                 c.extra_roots.push(path);
                             }
                         }
+                        Pick::CnDll => c.cn_dll = Some(path),
+                        Pick::OsDll => c.os_dll = Some(path),
                     });
                     if matches!(kind, Pick::Runtime) && !s.error {
                         s.status = "已加入检测范围，请选择可用环境或查看检测日志".into();
@@ -297,6 +368,45 @@ impl Launcher {
             }
         }
         self.show(Page::Home, cx);
+    }
+    fn inject_action(&mut self, operation: Operation, cx: &mut Cx<Self>) {
+        if self.inject_busy {
+            return;
+        }
+        self.inject_busy = true;
+        self.error = false;
+        self.status = format!("正在{}…", operation.label());
+        let cfg = self.cfg.clone();
+        let (tx, rx) = async_channel::unbounded();
+        std::thread::spawn(move || {
+            let mut sink = |line: &str| logs::append(cfg.region, line);
+            let result = runtime::inject::perform(&cfg, operation, &mut sink)
+                .map_err(|error| format!("{error:#}"));
+            let _ = tx.try_send(Event::InjectDone(operation, result));
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Event::InjectDone(operation, result)) = rx.recv().await {
+                let _ = this.update(cx, |s, cx| {
+                    s.inject_busy = false;
+                    match result {
+                        Ok(message) => {
+                            s.error = false;
+                            s.status = format!("{}成功 · {message}", operation.label());
+                        }
+                        Err(message) => {
+                            s.error = true;
+                            s.status = format!("{}失败 · {message}", operation.label());
+                        }
+                    }
+                    if matches!(s.page, Page::Logs) && !s.logs.paused {
+                        s.follow_logs(cx);
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+        cx.notify();
     }
     fn run(&mut self, action: Action, cx: &mut Cx<Self>) {
         if self.busy {
@@ -378,6 +488,7 @@ impl Launcher {
                                 s.status = text;
                                 s.fraction = f;
                             }
+                            Event::InjectDone(..) => {}
                             Event::Done(result) => {
                                 let was_game = s.game.take().is_some();
                                 s.attached = false;
@@ -736,6 +847,12 @@ impl Launcher {
                     .child(self.status_line());
             }
             Page::Settings => {
+                let mut body = column()
+                    .id("settings-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .gap_4();
                 for (id, title, path, kind) in [
                     ("cn-dir", "国服目录", &self.cfg.cn_dir, Pick::Cn),
                     ("os-dir", "国际服目录", &self.cfg.os_dir, Pick::Global),
@@ -746,7 +863,7 @@ impl Launcher {
                         Pick::Cache,
                     ),
                 ] {
-                    panel = panel.child(
+                    body = body.child(
                         row()
                             .gap_3()
                             .child(
@@ -762,7 +879,7 @@ impl Launcher {
                             })),
                     );
                 }
-                panel = panel.child(
+                body = body.child(
                     row()
                         .justify_between()
                         .child("SSD 资源加速")
@@ -797,7 +914,7 @@ impl Launcher {
                         )),
                 );
                 if !cfg!(windows) {
-                    panel = panel.child(row().justify_between().child("性能显示").child(button(
+                    body = body.child(row().justify_between().child("性能显示").child(button(
                         "hud",
                         if self.cfg.hud {
                             "已启用"
@@ -809,9 +926,128 @@ impl Launcher {
                         |s, c| s.change(c, |v| v.hud = !v.hud),
                     )));
                 }
-                panel = panel.child(
+                body = body.child(
+                    div()
+                        .w_full()
+                        .h_px()
+                        .flex_shrink_0()
+                        .bg(rgba(0xffffff20)),
+                );
+                body = body.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_lg()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("注入设置"),
+                );
+                body = body.child(row().justify_between().child("启用 DLL 注入").child(
+                    button(
+                        "inject-enabled",
+                        if self.cfg.inject {
+                            "已启用"
+                        } else {
+                            "已关闭"
+                        },
+                        self.cfg.inject,
+                        cx,
+                        |s, c| {
+                            s.change(c, |v| {
+                                v.inject = !v.inject;
+                                if !v.inject {
+                                    v.auto_inject = false;
+                                }
+                            })
+                        },
+                    ),
+                ));
+                if self.cfg.inject {
+                    body = body.child(
+                        row()
+                            .justify_between()
+                            .child("启动游戏后自动注入")
+                            .child(button(
+                                "auto-inject",
+                                if self.cfg.auto_inject {
+                                    "已启用"
+                                } else {
+                                    "已关闭"
+                                },
+                                self.cfg.auto_inject,
+                                cx,
+                                |s, c| s.change(c, |v| v.auto_inject = !v.auto_inject),
+                            )),
+                    );
+                }
+                for (pick_id, clear_id, title, path, validation, kind) in [
+                    (
+                        "cn-dll-pick",
+                        "cn-dll-clear",
+                        "国服 DLL",
+                        self.cfg.cn_dll.clone(),
+                        self.dll_validation(Region::Cn).clone(),
+                        Pick::CnDll,
+                    ),
+                    (
+                        "os-dll-pick",
+                        "os-dll-clear",
+                        "国际服 DLL",
+                        self.cfg.os_dll.clone(),
+                        self.dll_validation(Region::Global).clone(),
+                        Pick::OsDll,
+                    ),
+                ] {
+                    let path_text = path
+                        .as_ref()
+                        .map_or_else(|| "未选择 DLL".to_owned(), |p| p.display().to_string());
+                    let color = if validation.is_valid() {
+                        0x86ead0
+                    } else if matches!(
+                        validation,
+                        DllValidation::Unconfigured | DllValidation::Checking
+                    ) {
+                        0xb9c2db
+                    } else {
+                        0xffb2a8
+                    };
+                    let has_path = path.is_some();
+                    body = body.child(
+                        row()
+                            .gap_2()
+                            .child(
+                                column()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .gap_1()
+                                    .child(title)
+                                    .child(hint(path_text).truncate()),
+                            )
+                            .child(button(pick_id, "选择 DLL", false, cx, move |s, c| {
+                                s.pick(kind, c)
+                            }))
+                            .when(has_path, |r| {
+                                r.child(button(clear_id, "清除", false, cx, move |s, c| {
+                                    s.change(c, |v| match kind {
+                                        Pick::CnDll => v.cn_dll = None,
+                                        Pick::OsDll => v.os_dll = None,
+                                        _ => {}
+                                    })
+                                }))
+                            }),
+                    );
+                    body = body.child(
+                        hint(format!("{title}：{}", validation.message()))
+                            .flex_shrink_0()
+                            .text_color(rgb(color)),
+                    );
+                }
+                body = body.child(
+                    hint("hooks.json 必须与 DLL 位于同一目录；config.json 与 packet_schema.json 也由 DLL 从自身目录读取（config.json 缺失时自动创建，packet_schema.json 可选）。")
+                        .flex_shrink_0(),
+                );
+                body = body.child(
                     row()
                         .gap_2()
+                        .flex_shrink_0()
                         .child(button("sync", "检查并同步 SSD", false, cx, |s, c| {
                             s.run(Action::Sync, c)
                         }))
@@ -824,6 +1060,7 @@ impl Launcher {
                             }))
                         }),
                 );
+                return panel.child(body).child(self.status_line());
             }
             Page::Tools => {
                 if cfg!(windows) {
@@ -938,6 +1175,66 @@ impl Launcher {
                             cx,
                             |s, c| s.show(Page::Containers, c),
                         ));
+                }
+                if self.cfg.inject {
+                    let dll_text = self
+                        .cfg
+                        .dll()
+                        .map_or_else(|| "未配置 DLL".to_owned(), |p| p.display().to_string());
+                    let validation = self.dll_validation(self.cfg.region).clone();
+                    let color = if validation.is_valid() {
+                        0x86ead0
+                    } else if matches!(
+                        validation,
+                        DllValidation::Unconfigured | DllValidation::Checking
+                    ) {
+                        0xb9c2db
+                    } else {
+                        0xffb2a8
+                    };
+                    panel = panel.child(
+                        column()
+                            .gap_2()
+                            .flex_shrink_0()
+                            .child(
+                                hint(format!(
+                                    "DLL 注入 · {} · {dll_text}",
+                                    self.cfg.region.title()
+                                ))
+                                .truncate(),
+                            )
+                            .child(
+                                hint(validation.message())
+                                    .text_color(rgb(color))
+                                    .truncate(),
+                            )
+                            .child(
+                                row()
+                                    .gap_2()
+                                    .child(button(
+                                        "tools-inject",
+                                        if self.inject_busy {
+                                            "处理中…"
+                                        } else {
+                                            "注入 DLL"
+                                        },
+                                        false,
+                                        cx,
+                                        |s, c| s.inject_action(Operation::Inject, c),
+                                    ))
+                                    .child(button(
+                                        "tools-unload",
+                                        if self.inject_busy {
+                                            "处理中…"
+                                        } else {
+                                            "卸载 DLL"
+                                        },
+                                        false,
+                                        cx,
+                                        |s, c| s.inject_action(Operation::Unload, c),
+                                    )),
+                            ),
+                    );
                 }
                 panel = panel.child(
                     row()
@@ -1234,6 +1531,40 @@ impl Render for Launcher {
                     )
                     .child(self.status_line()),
             );
+        let inject_bar = self.cfg.inject.then(|| {
+            glass()
+                .absolute()
+                .right(px(42.))
+                .bottom(px(112.))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_3()
+                .py_2()
+                .child(hint(format!("DLL · {}", self.cfg.region.title())))
+                .child(button(
+                    "home-inject",
+                    if self.inject_busy {
+                        "处理中…"
+                    } else {
+                        "注入 DLL"
+                    },
+                    false,
+                    cx,
+                    |s, c| s.inject_action(Operation::Inject, c),
+                ))
+                .child(button(
+                    "home-unload",
+                    if self.inject_busy {
+                        "处理中…"
+                    } else {
+                        "卸载 DLL"
+                    },
+                    false,
+                    cx,
+                    |s, c| s.inject_action(Operation::Unload, c),
+                ))
+        });
         div()
             .size_full()
             .relative()
@@ -1258,7 +1589,10 @@ impl Render for Launcher {
                 stop(rgba(0x050715bf), 1.),
             )))
             .when(matches!(self.page, Page::Home), |d| {
-                d.child(stats).child(card).child(actions)
+                d.child(stats)
+                    .child(card)
+                    .child(actions)
+                    .when_some(inject_bar, |d, bar| d.child(bar))
             })
             .when(!matches!(self.page, Page::Home), |d| {
                 d.child(div().absolute().size_full().bg(rgba(0x03061180)))

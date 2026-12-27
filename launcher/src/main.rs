@@ -62,6 +62,14 @@ struct Config {
     container: u32,
     linux_root: Option<PathBuf>,
     extra_roots: Vec<PathBuf>,
+    #[serde(default)]
+    inject: bool,
+    #[serde(default)]
+    auto_inject: bool,
+    #[serde(default)]
+    cn_dll: Option<PathBuf>,
+    #[serde(default)]
+    os_dll: Option<PathBuf>,
 }
 fn home() -> PathBuf {
     dirs::home_dir().expect("没有用户目录")
@@ -118,6 +126,10 @@ impl Default for Config {
             container: 1,
             linux_root: None,
             extra_roots: vec![],
+            inject: false,
+            auto_inject: false,
+            cn_dll: None,
+            os_dll: None,
         };
         if cfg!(target_os = "linux")
             && let Ok(b) = fs::read(
@@ -146,6 +158,12 @@ impl Config {
         match self.region {
             Region::Cn => &self.cn_dir,
             Region::Global => &self.os_dir,
+        }
+    }
+    fn dll(&self) -> Option<&Path> {
+        match self.region {
+            Region::Cn => self.cn_dll.as_deref(),
+            Region::Global => self.os_dll.as_deref(),
         }
     }
     fn load() -> Result<Self> {
@@ -384,4 +402,53 @@ fn main() -> Result<()> {
     }
     ui::open(cfg);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn config_serde_backward_compatible_with_injection_fields() -> Result<()> {
+        let old = r#"{
+            "region": "Global",
+            "cn_dir": "/tmp/cn",
+            "os_dir": "/tmp/os",
+            "ssd_root": "/tmp/ssd",
+            "ssd": false,
+            "enhanced": false,
+            "hud": true,
+            "sync_mode": "Immediate",
+            "window_guard": true,
+            "defer_acquire": true,
+            "direct_present": true,
+            "managed": false,
+            "container": 1,
+            "linux_root": null,
+            "extra_roots": []
+        }"#;
+        let old_cfg: Config = serde_json::from_str(old)?;
+        assert!(!old_cfg.inject);
+        assert!(!old_cfg.auto_inject);
+        assert!(old_cfg.cn_dll.is_none());
+        assert!(old_cfg.os_dll.is_none());
+        assert!(old_cfg.dll().is_none());
+
+        let new = r#"{
+            "region": "Cn",
+            "inject": true,
+            "auto_inject": true,
+            "cn_dll": "/tmp/cn/Dragon.dll",
+            "os_dll": "/tmp/os/Dragon.dll"
+        }"#;
+        let new_cfg: Config = serde_json::from_str(new)?;
+        assert!(new_cfg.inject && new_cfg.auto_inject);
+        assert_eq!(new_cfg.dll(), Some(Path::new("/tmp/cn/Dragon.dll")));
+        let encoded = serde_json::to_value(&new_cfg)?;
+        let roundtrip: Config = serde_json::from_value(encoded)?;
+        assert!(roundtrip.inject && roundtrip.auto_inject);
+        assert_eq!(roundtrip.cn_dll, new_cfg.cn_dll);
+        assert_eq!(roundtrip.os_dll, new_cfg.os_dll);
+        Ok(())
+    }
 }

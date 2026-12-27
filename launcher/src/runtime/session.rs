@@ -159,6 +159,28 @@ fn candidates(cfg: &Config, l: &Layout) -> Vec<PathBuf> {
     paths
 }
 
+pub(super) fn active_game_dir(cfg: &Config, l: &Layout) -> Result<Option<PathBuf>> {
+    if let Some(game) = find(&candidates(cfg, l), l)? {
+        return Ok(game.exe.parent().map(Path::to_path_buf));
+    }
+    if cfg.ssd {
+        let mut views = Vec::new();
+        if cfg.enhanced && !cfg!(windows) {
+            views.push(cache::enhanced::view_path(cfg, &l.root));
+        }
+        views.push(cache::view_path(cfg, &l.root));
+        for view in views {
+            if fs::read_to_string(view.join(".spritz-source"))
+                .is_ok_and(|p| p == cfg.game().to_string_lossy())
+                && view.is_dir()
+            {
+                return Ok(Some(view));
+            }
+        }
+    }
+    Ok(Some(cfg.game().to_path_buf()))
+}
+
 pub fn status(cfg: &Config) -> Result<String> {
     let scan = scan(cfg);
     let l = scan.selected().context("未选择运行环境")?;
@@ -199,12 +221,13 @@ pub fn attach(cfg: &Config, session: &Session) -> Result<Option<Outcome>> {
     } else {
         "基础 SSD"
     };
-    session.watch(l, Some(game), None, mode, &mut file, || {})
+    session.watch(cfg, l, Some(game), None, mode, &mut file, || {})
 }
 
 impl Session<'_> {
     pub(super) fn supervise(
         &self,
+        cfg: &Config,
         l: &Layout,
         child: &mut Child,
         exe: &Path,
@@ -212,11 +235,12 @@ impl Session<'_> {
         file: &mut File,
         tick: impl FnMut(),
     ) -> Result<Outcome> {
-        self.watch(l, None, Some((child, exe)), mode, file, tick)?
+        self.watch(cfg, l, None, Some((child, exe)), mode, file, tick)?
             .context("游戏监控结束")
     }
     fn watch(
         &self,
+        cfg: &Config,
         l: &Layout,
         mut game: Option<Game>,
         mut launch: Option<(&mut Child, &Path)>,
@@ -229,6 +253,9 @@ impl Session<'_> {
         let mut stopped = false;
         let mut exit = None;
         let mut connected = true;
+        let mut auto_inject_attempts = 0u8;
+        let mut next_auto_inject: Option<Instant> = None;
+        let mut auto_inject_done = false;
         loop {
             if let Some((child, exe)) = &mut launch {
                 if exit.is_none() {
@@ -239,20 +266,69 @@ impl Session<'_> {
                 }
             }
             if let Some(g) = &game {
+                let pid = g.pid;
                 if !g.alive() {
                     game = None;
                     state = Some(State::Finishing);
                     (self.notify)(State::Finishing, "游戏已退出，正在清理…".into());
-                } else if state.is_none() {
-                    state = Some(State::Running);
-                    (self.notify)(
-                        State::Running,
-                        format!("游戏运行中 · {mode} · PID {}", g.pid),
-                    );
-                } else if deadline.is_some_and(|t| Instant::now() >= t) {
-                    deadline = None;
-                    state = Some(State::CanForce);
-                    (self.notify)(State::CanForce, "游戏仍未退出，可选择强制结束".into());
+                } else {
+                    if state.is_none() {
+                        state = Some(State::Running);
+                        (self.notify)(
+                            State::Running,
+                            format!("游戏运行中 · {mode} · PID {pid}"),
+                        );
+                    } else if deadline.is_some_and(|t| Instant::now() >= t) {
+                        deadline = None;
+                        state = Some(State::CanForce);
+                        (self.notify)(State::CanForce, "游戏仍未退出，可选择强制结束".into());
+                    }
+                    if state == Some(State::Running)
+                        && launch.is_some()
+                        && cfg.inject
+                        && cfg.auto_inject
+                        && !auto_inject_done
+                        && next_auto_inject.is_none_or(|t| Instant::now() >= t)
+                    {
+                        auto_inject_attempts += 1;
+                        if auto_inject_attempts == 1 {
+                            let _ = writeln!(file, "自动注入 DLL · {}", cfg.region.exe());
+                            (self.notify)(
+                                State::Running,
+                                format!("游戏运行中 · {mode} · PID {pid} · 正在自动注入 DLL…"),
+                            );
+                        }
+                        match super::inject::perform(
+                            cfg,
+                            super::inject::Operation::Inject,
+                            &mut |_| {},
+                        ) {
+                            Ok(message) => {
+                                auto_inject_done = true;
+                                next_auto_inject = None;
+                                let text = format!(
+                                    "游戏运行中 · {mode} · PID {pid} · 自动注入成功：{message}"
+                                );
+                                let _ = writeln!(file, "{text}");
+                                (self.notify)(State::Running, text);
+                            }
+                            Err(error)
+                                if auto_inject_attempts < 5
+                                    && format!("{error:#}").contains("退出码 3") =>
+                            {
+                                next_auto_inject = Some(Instant::now() + Duration::from_secs(1));
+                            }
+                            Err(error) => {
+                                auto_inject_done = true;
+                                next_auto_inject = None;
+                                let text = format!(
+                                    "游戏运行中 · {mode} · PID {pid} · 自动注入失败：{error:#}"
+                                );
+                                let _ = writeln!(file, "{text}");
+                                (self.notify)(State::Running, text);
+                            }
+                        }
+                    }
                 }
             }
             if game.is_none() && (exit.is_some() || launch.is_none()) {
@@ -352,6 +428,7 @@ mod tests {
                 },
             };
             let out = session.supervise(
+                &Config::default(),
                 &l,
                 &mut child,
                 &exe,

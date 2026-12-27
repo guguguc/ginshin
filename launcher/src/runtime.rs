@@ -11,6 +11,7 @@ mod discovery;
 mod transfer;
 pub use containers::{Container, LogKind, next_id};
 mod presentation;
+pub mod inject;
 pub mod session;
 pub use discovery::{Scan, scan};
 use presentation::MacOptions;
@@ -518,7 +519,7 @@ pub fn launch(
     let mut prev = String::new();
     let mut pos = 0;
     let mut next = Instant::now();
-    let result = session.supervise(l, &mut child, &exe, &mode, &mut file, || {
+    let result = session.supervise(cfg, l, &mut child, &exe, &mode, &mut file, || {
         if mac.as_ref().is_some_and(|m| m.guard) && Instant::now() >= next {
             let changed = guard(l, cfg, &mut pos, &mut prev).unwrap_or(false);
             next = Instant::now() + Duration::from_secs(if changed { 30 } else { 1 });
